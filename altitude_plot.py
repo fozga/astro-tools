@@ -49,6 +49,30 @@ MOON_PHASE_EMOJIS = [
     "🌘", "🌘", "🌑", "🌑", "🌑", "🌑"
 ]
 
+# ── Sky view chart constants ───────────────────────────────────────────────────
+SKY_HIGH_ALT = 15.0    # degrees above which illusion effect is negligible (window boundary)
+SKY_VIEW_PRE_MIN = 30  # minutes before rise / after set to show in window
+SKY_VIEW_DISC_STEP_MIN = 4  # draw a disc every N minutes (avoids comet-trail overlap)
+SKY_HORIZON_CLEAR_DEG = 2.5  # disc centre must be this many degrees below y=0 to be fully hidden
+
+# Sky background colour stops: (brightness_d, (R, G, B))
+# d≈0.87 is the sky brightness at the exact rise/set threshold (sun alt ≈ -0.83°)
+_SKY_STOPS = [
+    (0.00, (  5,  10,  25)),   # #050A19
+    (0.10, ( 10,  20,  40)),   # #0A1428
+    (0.20, ( 20,  40,  90)),   # #14285A
+    (0.35, ( 40,  80, 160)),   # #2850A0
+    (0.50, ( 80, 110, 190)),   # #506EBE
+    (0.87, (255, 150, 100)),   # #FF9664 – sunrise/sunset warm glow
+    (1.00, ( 70, 130, 255)),   # #4682FF
+]
+
+# Body colours at horizon vs high altitude
+_BODY_RGB = {
+    'sun':  {'horizon': (255, 180,  80), 'high': (255, 244, 232)},
+    'moon': {'horizon': (240, 200, 140), 'high': (235, 235, 225)},
+}
+
 def parse_args():
     """Parse and return command-line arguments."""
     p = argparse.ArgumentParser(description='Plot astronomical models for Sun/Moon.')
@@ -74,6 +98,8 @@ def parse_args():
                    help='Do not save CSV (default: CSV is not saved; use --csv to enable)')
     p.add_argument('--csv', action='store_true',
                    help='Save CSV output (default: off)')
+    p.add_argument('--sky-view', action='store_true',
+                   help='Generate a visual sky-scene chart (requires --window sunrise/sunset/moonrise/moonset)')
 
     return p.parse_args()
 
@@ -165,6 +191,21 @@ def geo_altitude(ra_deg, dec_deg, gmst_h, lat_deg, lon_deg):
     sh = math.sin(lat)*math.sin(dec) + math.cos(lat)*math.cos(dec)*math.cos(H)
     return math.degrees(math.asin(max(-1.0, min(1.0, sh))))
 
+
+def geo_azimuth(ra_deg, dec_deg, gmst_h, lat_deg, lon_deg):
+    """Azimuth (degrees, 0=N, 90=E, 180=S, 270=W) of a body at given RA/Dec and observer location."""
+    lst_h = (gmst_h + lon_deg / 15.0) % 24.0
+    H = math.radians(15.0 * (lst_h - ra_deg / 15.0))
+    lat = math.radians(lat_deg)
+    dec = math.radians(dec_deg)
+    sin_alt = math.sin(lat)*math.sin(dec) + math.cos(lat)*math.cos(dec)*math.cos(H)
+    cos_alt = math.sqrt(max(0.0, 1.0 - sin_alt*sin_alt))
+    if cos_alt < 1e-10:
+        cos_alt = 1e-10
+    sin_az = math.cos(dec) * math.sin(H) / cos_alt
+    cos_az = (math.sin(dec) - sin_alt * math.sin(lat)) / (cos_alt * math.cos(lat))
+    return (math.degrees(math.atan2(sin_az, cos_az)) + 360.0) % 360.0
+
 def sky_brightness(sun_alt_deg, h_day=DEFAULT_HD):
     """Sky brightness 0–1 from solar altitude; 0 at nautical twilight (-18°), 1 at day."""
     h = np.asarray(sun_alt_deg, float)
@@ -205,6 +246,275 @@ def get_event_for_day(events, target_date, tz):
         if ev.astimezone(tz).date() == target_date:
             return ev
     return None
+
+
+def azimuth_at_event(ev_dt, lat, lon, body='sun'):
+    """Return azimuth (degrees) at given event time for sun or moon. Returns None if ev_dt is None."""
+    if ev_dt is None:
+        return None
+    dt_u = ev_dt.astimezone(ZoneInfo('UTC'))
+    jd = to_jd(dt_u)
+    gmst = gmst_hours(jd)
+    if body == 'sun':
+        ra, dec, _ = sun_ephemeris(jd)
+    else:
+        ra, dec, _ = moon_ephemeris(jd)
+    return geo_azimuth(ra, dec, gmst, lat, lon)
+
+
+def _azimuth_label(az_deg):
+    """Format azimuth as e.g. '92°' or '268°'."""
+    if az_deg is None:
+        return '—'
+    return f'{az_deg:.0f}°'
+
+
+# ── Sky view colour helpers ───────────────────────────────────────────────────
+
+def _interp_rgb(c0, c1, t):
+    """Linearly interpolate two (R,G,B) tuples by factor t in [0,1]."""
+    return tuple(int(a + t * (b - a)) for a, b in zip(c0, c1))
+
+
+def _rgb_hex(rgb):
+    return '#{:02x}{:02x}{:02x}'.format(*rgb)
+
+
+def _sky_color(d):
+    """Sky background hex colour for brightness value d in [0,1]."""
+    d = max(0.0, min(1.0, float(d)))
+    for i in range(len(_SKY_STOPS) - 1):
+        d0, c0 = _SKY_STOPS[i]
+        d1, c1 = _SKY_STOPS[i + 1]
+        if d <= d1:
+            t = (d - d0) / (d1 - d0)
+            return _rgb_hex(_interp_rgb(c0, c1, t))
+    return _rgb_hex(_SKY_STOPS[-1][1])
+
+
+def _body_color_rgba(alt_deg, body='sun'):
+    """
+    RGBA colour string for the body disc.
+    Colour transitions from horizon to high based on altitude.
+    Opacity fades for altitudes below zero (body setting behind horizon).
+    """
+    t = max(0.0, min(1.0, alt_deg / SKY_HIGH_ALT))
+    c = _BODY_RGB[body]
+    r, g, b = _interp_rgb(c['horizon'], c['high'], t)
+    alpha = max(0.0, min(1.0, 1.0 + alt_deg / 4.0)) if alt_deg < 0.0 else 1.0
+    return f'rgba({r},{g},{b},{alpha:.3f})'
+
+
+def create_sky_view(times_48h, sun_alt_48h, moon_alt_48h, events_today,
+                    args, lat, lon, tz, target_date, moon_frac, moon_emoji):
+    """
+    Generate a visual sky-scene chart showing the Sun or Moon rising/setting:
+    - Background: gradient strips coloured by sky brightness
+    - Body: coloured disc at each time step, size proportional to apparent angular diameter
+    - Window: from SKY_VIEW_PRE_MIN before event to altitude SKY_HIGH_ALT (or vice versa)
+    Returns a Plotly Figure or None if the event is unavailable.
+    """
+    window = args.window
+    if window == 'full':
+        print('Warning: --sky-view requires --window sunrise/sunset/moonrise/moonset', file=sys.stderr)
+        return None
+
+    is_rise     = window.endswith('rise')
+    is_sun_body = window.startswith('sun')
+    body_name   = 'sun' if is_sun_body else 'moon'
+    base_deg    = SUN_BASE_DEG if is_sun_body else MOON_BASE_DEG
+    body_alt_48h = sun_alt_48h if is_sun_body else moon_alt_48h
+
+    center_ev = events_today.get(window)
+    if center_ev is None:
+        print(f'Warning: no {window} event found for {target_date}', file=sys.stderr)
+        return None
+
+    # Search ±3 h around event to locate HIGH_ALT crossing
+    s_start = center_ev - timedelta(hours=3)
+    s_end   = center_ev + timedelta(hours=3)
+    s_mask  = [(s_start <= t <= s_end) for t in times_48h]
+    times_s      = [t for t, m in zip(times_48h,     s_mask) if m]
+    body_alts_s  = [a for a, m in zip(body_alt_48h,  s_mask) if m]
+    sun_alts_s   = [a for a, m in zip(sun_alt_48h,   s_mask) if m]
+
+    # Determine display window
+    if is_rise:
+        win_start = center_ev - timedelta(minutes=SKY_VIEW_PRE_MIN)
+        win_end   = times_s[-1]
+        for t, a in zip(times_s, body_alts_s):
+            if t > center_ev and a >= SKY_HIGH_ALT:
+                win_end = t
+                break
+    else:
+        win_end   = center_ev + timedelta(minutes=SKY_VIEW_PRE_MIN)
+        win_start = times_s[0]
+        for t, a in zip(reversed(times_s), reversed(body_alts_s)):
+            if t < center_ev and a >= SKY_HIGH_ALT:
+                win_start = t
+                break
+
+    w_mask      = [(win_start <= t <= win_end) for t in times_s]
+    times_w     = [t for t, m in zip(times_s,    w_mask) if m]
+    body_alts_w = np.array([a for a, m in zip(body_alts_s, w_mask) if m])
+    sun_alts_w  = np.array([a for a, m in zip(sun_alts_s,  w_mask) if m])
+
+    if len(times_w) < 2:
+        return None
+
+    sky_b_w = sky_brightness(sun_alts_w, DEFAULT_HD)
+    # Use max(alt, 0) so disc keeps its horizon-size even when slightly below horizon
+    app_sizes = base_deg * illusion_multiplier(np.maximum(body_alts_w, 0.0), args.c)
+
+    x_vals = [t.astimezone(tz).replace(tzinfo=None) for t in times_w]
+    x_step = x_vals[1] - x_vals[0]
+    y_min  = max(-8.0, float(body_alts_w.min()) - 2.0)
+    y_max  = float(body_alts_w.max()) + 4.0
+
+    fig = go.Figure()
+
+    # ── Background gradient strips ────────────────────────────────────────────
+    for i in range(len(x_vals)):
+        x0 = x_vals[i]
+        x1 = x_vals[i + 1] if i + 1 < len(x_vals) else x_vals[i] + x_step
+        fig.add_shape(
+            type='rect', xref='x', yref='y',
+            x0=x0, x1=x1, y0=y_min, y1=y_max,
+            fillcolor=_sky_color(float(sky_b_w[i])),
+            line_width=0, layer='below',
+        )
+
+    # Ground below horizon (semi-opaque dark overlay)
+    fig.add_shape(
+        type='rect', xref='x', yref='y',
+        x0=x_vals[0], x1=x_vals[-1] + x_step, y0=y_min, y1=0.0,
+        fillcolor='rgba(10,6,3,0.90)', line_width=0, layer='above',
+    )
+
+    # Horizon reference line
+    fig.add_shape(
+        type='line', xref='x', yref='y',
+        x0=x_vals[0], x1=x_vals[-1] + x_step, y0=0, y1=0,
+        line=dict(color='rgba(210,210,180,0.55)', width=1.2, dash='dot'),
+    )
+
+    # ── Body disc traces ──────────────────────────────────────────────────────
+    BASE_PX = 38.0
+    scale   = BASE_PX / base_deg  # scale factor: degrees → pixels
+
+    body_colors = [_body_color_rgba(float(a), body_name) for a in body_alts_w]
+    mk_sizes    = [float(s) * scale for s in app_sizes]
+
+    # Subsample disc positions so circles never visually overlap.
+    # Compute step dynamically: target spacing = 2.5 × max disc diameter.
+    chart_plot_px = 1090.0  # approximate plot-area width in pixels
+    total_min = (x_vals[-1] - x_vals[0]).total_seconds() / 60.0
+    px_per_min = chart_plot_px / max(total_min, 1.0)
+    max_disc_px = BASE_PX * (1.0 + (0.03 + 0.77 * args.c))  # disc size at horizon
+    min_spacing_px = max_disc_px * 1.2
+    dyn_step_min = min_spacing_px / px_per_min
+    disc_step = max(1, round(max(SKY_VIEW_DISC_STEP_MIN, dyn_step_min) / DEFAULT_FREQ_MIN))
+    disc_idx  = list(range(0, len(x_vals), disc_step))
+
+    # Snap the extreme below-horizon disc so the entire circle sits under y=0.
+    # For rise: snap the last below-horizon disc; for set: the first.
+    below_pairs = [(j, i) for j, i in enumerate(disc_idx) if body_alts_w[i] < 0]
+    if below_pairs:
+        if is_rise:
+            j_ext, i_ext = below_pairs[-1]   # last below-horizon disc (closest to event)
+            if body_alts_w[i_ext] > -SKY_HORIZON_CLEAR_DEG:
+                cands = [i for i in range(i_ext + 1) if body_alts_w[i] <= -SKY_HORIZON_CLEAR_DEG]
+                if cands:
+                    disc_idx[j_ext] = max(cands)  # nearest qualifying index before event
+        else:
+            j_ext, i_ext = below_pairs[0]    # first below-horizon disc (closest to event)
+            if body_alts_w[i_ext] > -SKY_HORIZON_CLEAR_DEG:
+                cands = [i for i in range(i_ext, len(body_alts_w)) if body_alts_w[i] <= -SKY_HORIZON_CLEAR_DEG]
+                if cands:
+                    disc_idx[j_ext] = min(cands)  # nearest qualifying index after event
+
+    x_disc    = [x_vals[i]         for i in disc_idx]
+    y_disc    = [body_alts_w[i]    for i in disc_idx]
+    col_disc  = [body_colors[i]    for i in disc_idx]
+    sz_disc   = [mk_sizes[i]       for i in disc_idx]
+
+    # Glow (single layer, modest size – applied to subsampled positions)
+    fig.add_trace(go.Scatter(
+        x=x_disc, y=y_disc,
+        mode='markers',
+        marker=dict(
+            size=[s * 1.3 for s in sz_disc],
+            color=col_disc,
+            opacity=0.20,
+            line_width=0,
+        ),
+        hoverinfo='skip', showlegend=False,
+    ))
+    # Main disc with thin dark border for visual separation
+    fig.add_trace(go.Scatter(
+        x=x_disc, y=y_disc,
+        mode='markers',
+        marker=dict(
+            size=sz_disc,
+            color=col_disc,
+            line=dict(width=1.5, color='rgba(0,0,0,0.55)'),
+        ),
+        hovertemplate='%{x|%H:%M}<br>alt: %{y:.1f}°<extra></extra>',
+        showlegend=False,
+        name=body_name,
+    ))
+
+    # ── Event marker (exact rise/set line) ───────────────────────────────────
+    ev_plot  = center_ev.astimezone(tz).replace(tzinfo=None)
+    ev_color = '#ffb000' if is_sun_body else '#b0c7ff'
+    fig.add_vline(x=ev_plot, line_color=ev_color, line_width=1.5, line_dash='dash', opacity=0.65)
+
+    # ── Layout ────────────────────────────────────────────────────────────────
+    tick_x = [x for x in x_vals if x.minute % 5 == 0]
+    x_range = [x_vals[0], x_vals[-1] + x_step]
+
+    loc_label  = _location_label(lat, lon)
+    title_date = target_date.strftime('%d.%m.%Y')
+    ev_time    = center_ev.astimezone(tz).strftime('%H:%M')
+    az         = azimuth_at_event(center_ev, lat, lon, body_name)
+    az_str     = _azimuth_label(az)
+    icon       = '☀' if is_sun_body else moon_emoji
+    body_label = 'SUN' if is_sun_body else f'MOON ({moon_frac:.0f}% ill.)'
+    ev_label   = window.replace('rise', ' rise').replace('set', ' set').upper()
+
+    fig.update_layout(
+        title=dict(
+            text=(
+                f'{icon} <b>{body_label}</b> {ev_label} – {loc_label}, {title_date}'
+                f'<br><span style="font-size:12px;font-weight:normal;color:#bfbfbf">'
+                f'{ev_time} local (az {az_str})'
+                f'</span>'
+            ),
+            font_size=16,
+        ),
+        xaxis=dict(
+            range=x_range, tickvals=tick_x, tickformat='%H:%M',
+            tickfont_size=11, title_text='Local time', title_font_size=12,
+            gridcolor='rgba(255,255,255,0.07)', zeroline=False,
+            linecolor='rgba(200,200,200,0.25)',
+        ),
+        yaxis=dict(
+            range=[y_min, y_max],
+            title_text='Altitude [°]', title_font_size=12, tickfont_size=11,
+            gridcolor='rgba(255,255,255,0.07)', zeroline=False,
+            linecolor='rgba(200,200,200,0.25)',
+        ),
+        plot_bgcolor='rgba(0,0,0,0)',
+        paper_bgcolor='rgba(8,12,24,1)',
+        font=dict(color='#d8d8d8'),
+        margin=dict(l=70, r=40, t=110, b=60),
+        height=580, width=1200,
+        showlegend=False,
+        hovermode='x unified',
+    )
+
+    return fig
+
 
 def main():
     """Run the astronomical models plotter."""
@@ -364,14 +674,18 @@ def main():
         ann.font.size = 12
 
     def fmt(ev): return '—' if ev is None else ev.astimezone(tz).strftime('%H:%M')
-    line1 = f'☀ rise: {fmt(events_today["sunrise"])}   ☀ set: {fmt(events_today["sunset"])}'
-    line2 = f'{moon_emoji} rise: {fmt(events_today["moonrise"])}   {moon_emoji} set: {fmt(events_today["moonset"])}   (illumination: {moon_frac:.0f}%)'
+    sun_rise_az = azimuth_at_event(events_today['sunrise'], lat, lon, 'sun')
+    sun_set_az = azimuth_at_event(events_today['sunset'], lat, lon, 'sun')
+    moon_rise_az = azimuth_at_event(events_today['moonrise'], lat, lon, 'moon')
+    moon_set_az = azimuth_at_event(events_today['moonset'], lat, lon, 'moon')
+    line1 = f'☀ rise: {fmt(events_today["sunrise"])} (az {_azimuth_label(sun_rise_az)})   ☀ set: {fmt(events_today["sunset"])} (az {_azimuth_label(sun_set_az)})'
+    line2 = f'{moon_emoji} rise: {fmt(events_today["moonrise"])} (az {_azimuth_label(moon_rise_az)})   {moon_emoji} set: {fmt(events_today["moonset"])} (az {_azimuth_label(moon_set_az)})   (illumination: {moon_frac:.0f}%)'
 
     title_date = target_date.strftime("%d.%m.%Y")
     fig.update_layout(
         title=dict(
             text=(
-                f'{icon} <b>{args.mode.upper()}</b> – {loc_label}, {title_date} | c={args.c:.2f}'
+                f'{icon} <b>{args.mode.upper()}</b> – {loc_label}, {title_date}'
                 f'<br><span style="font-size:13px;font-weight:normal;color:#bfbfbf">{line1}</span>'
                 f'<br><span style="font-size:13px;font-weight:normal;color:#bfbfbf">{line2}</span>'
             ),
@@ -414,6 +728,27 @@ def main():
                 sys.exit(1)
             raise
         outputs.append(str(png_path))
+
+    if args.sky_view and save_chart:
+        sky_fig = create_sky_view(
+            times_48h, sun_alt_48h, moon_alt_48h, events_today,
+            args, lat, lon, tz, target_date, moon_frac, moon_emoji,
+        )
+        if sky_fig is not None:
+            base_dir = Path(args.outdir)
+            charts_dir = base_dir / 'charts'
+            charts_dir.mkdir(parents=True, exist_ok=True)
+            stem = _file_stem(lat, lon, target_date, args.mode, args.window)
+            sky_path = charts_dir / f'{stem}_skyview.png'
+            try:
+                sky_fig.write_image(sky_path, scale=2)
+            except Exception as e:
+                err_msg = str(e).lower()
+                if 'kaleido' in err_msg or 'orca' in err_msg or 'image export' in err_msg:
+                    print('Error: PNG export requires kaleido. Install with: pip install kaleido', file=sys.stderr)
+                    sys.exit(1)
+                raise
+            outputs.append(str(sky_path))
 
     if outputs:
         print(f'Done: {args.mode} {target_date} -> {" | ".join(outputs)}')
